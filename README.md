@@ -1,127 +1,102 @@
-# American Accent Coach
+# Leviosa
 
-A local app that records your voice, works out which sounds you actually made, compares them with
-General American pronunciation, and tells you what to fix, with the correct IPA, a plain-English
-respelling, and audio for every word.
+**An American accent coach that hears what you actually said, not what you meant to say.**
 
-## Run it
+Record a sentence. Leviosa finds every sound you made, compares it with General American, and
+tells you which sound to fix first, how to fix it, and what it should sound like. It runs
+entirely on your machine.
 
-Requires [uv](https://docs.astral.sh/uv/) and `ffmpeg` (`brew install ffmpeg`).
+## Why it's hard
 
-```bash
-uv sync
-uv run python -m app
-```
-
-Open http://127.0.0.1:8000 in Chrome, Safari, or Firefox and allow microphone access.
-The first start downloads the speech models and voice (~3.3 GB). Requires Python 3.12 (uv installs it). After that everything runs offline.
-
-## What it does
-
-- **Practice a sentence**: pick a focus (TH, R, R/L, V/W, short vowels, the American A, flap T,
-  final consonants) or type your own sentence, listen to an American voice, then record yourself.
-- **Free speech**: say anything. Whisper works out which words you meant, then each word is checked.
-- **Pronunciation lookup**: type any word or sentence to get the American IPA, a respelling
-  (`comfortable` → `KUHM-fur-duh-buhl`), ARPAbet, accepted variants, and notes.
-
-Pronunciations are shown as plain-English "say it like" spellings (`about` → `uh-BOWT`; CAPS marks
-the stressed syllable), and each sound is named with an example word (`"th" (as in think)`). Switch
-on **Show IPA symbols** in the top right to also see IPA and ARPAbet.
-
-For each recording you get:
-- an overall score, and each word colored good / needs work / mispronounced
-- per word: the correct IPA, what you said in IPA, a sound-by-sound comparison, and buttons to hear
-  the correct version (normal or slow) and replay **your own** version of that word
-- a specific tip for each mistake (e.g. "/θ/ → /s/: move the tongue forward so the tip touches the
-  back of the upper teeth…")
-- your recurring mistakes across the recording
-- what a listener understood (the Whisper transcript), which shows whether you were intelligible
-
-Space bar starts and stops recording.
-
-## The voice
-
-**Listen** and **Slowly** use [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache-2.0),
-a small open-source voice model that runs locally (~0.3 s per sentence, then cached). It's given
-phonemes, not text, built from the same American pronunciations the coach scores against, so the voice
-says exactly what it teaches (the soft T in "water", the R in "corner").
+Speech models are trained to understand you, not to judge you. Whisper turns "I sink so" into
+"I think so". A standard phoneme recognizer hears a British "car" as `kɑːɹ`, because its
+training labels came from the dictionary instead of from listening. Off-the-shelf models hide
+exactly the mistakes a learner needs to hear about.
 
 ## How it works
 
 ```
-mic → browser MediaRecorder → /api/analyze
-        ├─ ffmpeg → 16 kHz mono, trim silence
-        ├─ phoneme recognizer A: mrrubino/wav2vec2-large-xlsr-53-l2-arctic-phoneme
-        │     trained on L2-ARCTIC, where annotators wrote down what accented speakers ACTUALLY said
-        ├─ phoneme recognizer B: facebook/wav2vec2-lv-60-espeak-cv-ft
-        │     leans toward dictionary pronunciations, but hears the flap T and non-English sounds
-        ├─ Whisper (faster-whisper small.en) → the words you meant / a listener heard
-        └─ CMUdict → expected American phones per word
-              → weighted alignment of A and B (app/align.py) → combined verdict → tips (app/feedback.py)
+mic → ffmpeg (16 kHz mono, silence trimmed)
+    ├─ wav2vec2 trained on L2-ARCTIC   what accented speakers actually say
+    ├─ wav2vec2 trained on espeak      flap T, rolled R, retroflex T
+    ├─ Whisper                         which words you meant
+    └─ CMUdict + American surface rules (flaps, glottal T, linking)
+         → weighted Needleman–Wunsch alignment of both recognizers
+         → acoustic checks on force-aligned spans
+         → ranked, graded feedback
 ```
 
-Whisper alone can't find pronunciation mistakes, because it auto-corrects: "I sink so" comes back
-as "I think so".
+- **Two recognizers, one verdict.** A mistake counts as confirmed when both models hear it, when
+  it's a known accent pattern, or when it repeats. Model noise is random; real accent features
+  are consistent.
+- **Acoustics where the labels lie.** Each check is normalized to the speaker, so it works for
+  any voice:
+  - R quality: F3 ratio
+  - Aspiration of P/T/K: voice onset time
+  - Dark L: F2 ratio
+  - V/W: log-probability ratio
+- **CTC Viterbi forced alignment** places every word, even when sounds were dropped. You can
+  replay your own version of any word.
+- **American speech isn't penalized.** Flaps, glottal T, weak forms, dropped H and T/D + you →
+  ch/j are all accepted.
+- **The voice says what the coach teaches.** Kokoro-82M is fed phonemes, not text, built from
+  the same pronunciations used for scoring.
 
-**Why two phoneme recognizers.** Recognizer B was trained on labels generated from the *text* of
-each recording, so it partly guesses the dictionary pronunciation. A British speaker's "car"
-(no R) comes out of it as `kɑːɹ`, which hides mild and moderate accents. Recognizer A was trained
-on human transcriptions of accented speech, so it hears the dropped R, TH→D, V→F and so on, but it
-is noisier. Each mistake is therefore graded:
+## Results
 
-- **confirmed:** both recognizers hear it, *or* it's a textbook accent pattern (TH→D, V→W, R→L,
-  dropped R, final Z→S…), *or* the same mistake repeats in the recording. Noise is random; accent
-  features are consistent.
-- **possible:** a one-off that only recognizer A heard. It's shown with a "Possible issue" tag and
-  barely affects the score.
-- The flap T and non-English sounds (rolled R, retroflex T) come from recognizer B, since A has
-  no symbols for them.
+| | Before | After |
+|---|---|---|
+| Indian-English voices, score (issues found) | 94–99 (2–6) | 77–87 (18–31) |
+| American voices, score | 99 | 96 |
+| False alarms on normal American speech (268 recordings) | 9–51% | 0–2% |
+| Word clips with exactly the right word | 39% | 64% (Whisper's timestamps: 37%) |
+| Word clips with bleed from neighboring words | 23% | 3% |
 
-Benchmark (5 sentences × 11 synthetic voices; issues = confirmed non-American sounds):
+Thresholds are calibrated on CMU ARCTIC, L2-ARCTIC and Svarah (100+ speakers, 19 Indian
+languages). The score benchmark uses synthetic voices, so real accents will vary.
 
-| Voice | Score | Issues | Top features found |
-|---|---|---|---|
-| American | 96 | 4 | (noise) |
-| British | 90 | 13 | dropped R ("bird" → "bud", "car" → "kah") |
-| Indian English ×3 | 77–87 | 18–31 | hard T, TH→D/T, V→F, "bird" with the "book" vowel |
-| Chinese-accented | 80 | 29 | hard T, final Z→S, "sit" → "seat" |
-| Spanish/French/German/Japanese/Russian | 30–51 | 76–122 | many |
+## Features
 
-With only recognizer B (the original design), the Indian and British voices scored 94–99 and got
-2–6 issues, which was no different from the American voice.
+- **Practice:** a random sentence, an American reference voice, then your recording.
+- **Lessons:** 22 connected-speech processes ("gonna", linking, the held T). Each phrase accepts
+  either the casual or the careful form and tells you which one you used.
+- **Open mic:** say anything and every word is checked.
+- **Lookup:** IPA, a plain-English respelling (`comfortable` → `KUHM-fur-duh-buhl`) and audio
+  for any word or sentence.
 
-The scoring is designed not to penalize normal American speech:
-- flap T/D (`water` → WAH-der, `sit in` → si-din), glottal T, the cot/caught merger
-- reduced unstressed vowels, and all dictionary variants (`Wednesday` with -dee or -day)
-- connected-speech merges (`please‿sit`, `visited‿the`)
-- r-colored vowels heard as vowel + ɹ
+## Run it
 
-| File | Role |
-|---|---|
-| `app/lexicon.py` | CMUdict lookup, suffix fallback, IPA, respelling, syllables, flap rule, numbers |
-| `app/phones.py` | recognizer token → American phone mapping, substitution/insertion/deletion costs |
-| `app/align.py` | Needleman–Wunsch alignment, best-variant rescoring, insertion attribution |
-| `app/feedback.py` | per-word scores, tips knowledge base, recurring patterns |
-| `app/tts.py` | natural American voice for Listen (Kokoro-82M), fed the coach's own American pronunciations |
-| `app/segment.py` | finds each word in the recording (CTC forced alignment) for "play your version" |
-| `app/recognizer.py` | audio decoding, wav2vec2 phoneme recognition, Whisper |
-| `app/main.py` | FastAPI server and API |
-| `static/` | web UI (typeset in EB Garamond, bundled in `static/fonts/` under the SIL Open Font License) |
-
-Configuration via environment variables: `ACCENT_WHISPER_MODEL` (default `small.en`; `base.en`
-is faster, `medium.en` more accurate), `ACCENT_PHONEME_MODEL`, `ACCENT_DETAIL_MODEL`, and `ACCENT_VOICE`
-(default `af_heart`; other American voices include `af_bella`, `am_michael`, `am_fenrir`).
-
-## Tests
+Requires [uv](https://docs.astral.sh/uv/) and `ffmpeg`.
 
 ```bash
+uv sync
+uv run python -m app      # http://127.0.0.1:8000
 uv run pytest
 ```
 
+The first run downloads about 3.3 GB of models. After that, everything runs offline on CUDA,
+Apple MPS or CPU.
+
+| Variable | Purpose |
+|---|---|
+| `ACCENT_WHISPER_MODEL` | Whisper size (default `small.en`) |
+| `ACCENT_PHONEME_MODEL`, `ACCENT_DETAIL_MODEL` | Override the two recognizers |
+| `ACCENT_VOICE` | Kokoro voice (default `af_heart`) |
+| `ACCENT_PASSWORD` | Require a password on every page and API call |
+| `ACCENT_SAVE_DIR` | Where recordings are saved for debugging (`""` turns saving off) |
+
+## Evaluation
+
+```bash
+uv run python scripts/eval_corpus.py run && uv run python scripts/eval_corpus.py report
+uv run python scripts/eval_l2arctic.py run && uv run python scripts/eval_l2arctic.py report
+```
+
+The first script reports flag rates per native language and gender. The second reports catch
+and false-alarm rates against expert phone annotations.
+
 ## Limitations
 
-- The recognizers are good but not perfect. "Possible issue" items especially are hints, so trust
-  the recurring-mistakes list most.
-- The benchmark uses synthetic voices. Real accents vary more, so results on your own voice may differ.
-- Scoring covers individual sounds. Intonation, rhythm, and word stress aren't scored yet.
-- Words not in CMUdict (and not reachable via simple suffixes) are shown but not scored.
+- Scoring covers individual sounds only, not intonation, rhythm or word stress.
+- TH vs D/T and Indian Z → S can't be detected reliably yet.
+- The L2-ARCTIC data is licensed for non-commercial use only.

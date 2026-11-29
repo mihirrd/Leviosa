@@ -20,7 +20,7 @@ from .lexicon import american_surface, base, is_vowel, lookup, number_to_words, 
 MODEL_REPO = "hexgrad/Kokoro-82M"
 VOICE = os.environ.get("ACCENT_VOICE", "af_heart")  # American English voices start with "a"
 SAMPLE_RATE = 24_000
-SPEEDS = {"normal": 0.95, "slow": 0.7}
+SPEED = 0.95
 MAX_PHONEMES = 500  # Kokoro's limit is 510 per chunk
 
 # ARPAbet -> Kokoro's (misaki) American phoneme alphabet.
@@ -47,6 +47,8 @@ def word_to_kokoro(phones: list[str], stressed: bool = True) -> str:
     out = []
     for i, p in enumerate(phones):
         b, st = base(p), stress(p)
+        if b == "OW" and st == 0 and i == len(phones) - 1 and i and is_vowel(phones[i - 1]) and stress(phones[i - 1]) == 1:
+            st = 2  # Rio, Leo: a final "o" right after a stressed vowel is swallowed unless it keeps some stress
         if b == "AH" and st == 0:
             # Syllabic L at the end of a word: little -> lˈɪɾᵊl
             sym = "ᵊ" if i == len(phones) - 2 and base(phones[-1]) == "L" else "ə"
@@ -124,22 +126,29 @@ class Speaker:
         self.model = KModel(repo_id=MODEL_REPO).eval()
         self.voice = torch.load(hf_hub_download(MODEL_REPO, f"voices/{voice}.pt"), weights_only=True)
         self._lock = threading.Lock()
-        self._cache: OrderedDict[tuple[str, str], bytes] = OrderedDict()
+        self._cache: OrderedDict[str, bytes] = OrderedDict()
 
-    def wav(self, text: str, speed: str = "normal") -> bytes:
+    def wav(self, text: str) -> bytes:
         """Speak `text` and return a WAV file. Results are cached (most recent 200)."""
-        key = (text.strip(), speed)
+        return self.wav_phonemes(text_to_kokoro(text), key=text.strip())
+
+    def wav_phonemes(self, phonemes: str, key: str | None = None) -> bytes:
+        """Speak a Kokoro phoneme string (see text_to_kokoro) and return a WAV file."""
+        key = key or "/" + phonemes
+        if phonemes and phonemes.rstrip()[-1] not in ".!?…":
+            # End like a sentence: without it the voice clips a final vowel ("trio" -> "tri-uh").
+            phonemes = phonemes.rstrip() + "."
         with self._lock:
             if key in self._cache:
                 self._cache.move_to_end(key)
                 return self._cache[key]
             pieces = []
-            for ps in _chunks(text_to_kokoro(text)):
+            for ps in _chunks(phonemes):
                 if not ps:
                     continue
                 ref_s = self.voice[min(len(ps), len(self.voice)) - 1]
                 with self.torch.inference_mode():
-                    audio = self.model(ps, ref_s, SPEEDS[speed])
+                    audio = self.model(ps, ref_s, SPEED)
                 pieces.append(audio.float().cpu().numpy())
                 pieces.append(np.zeros(int(0.12 * SAMPLE_RATE), dtype=np.float32))
             data = _encode(np.concatenate(pieces) if pieces else np.zeros(1, dtype=np.float32))
